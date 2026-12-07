@@ -3,7 +3,9 @@
 //! (responses, bodies, trailers, releases, resets, shutdown, reading the
 //! output or not). Oracles: no panic; open streams never exceed the cap; the
 //! output stays bounded however the client behaves; once the connection
-//! fails it reports the same error on every call and takes no more input.
+//! fails it reports the same error on every call and takes no more input;
+//! an extended CONNECT (RFC 8441) reaches the application only with the
+//! setting on, and then as a `GET` with a scheme.
 
 #![no_main]
 
@@ -18,6 +20,8 @@ use libfuzzer_sys::fuzz_target;
 enum Op {
     Raw(Vec<u8>),
     Request { stream: u8, path: u8, end: bool, extra: Vec<(Vec<u8>, Vec<u8>)> },
+    /// An extended CONNECT: `omit` drops one of its pseudo-headers (0 to 4).
+    Connect { stream: u8, protocol: Vec<u8>, omit: u8, method: bool, end: bool },
     Headers { stream: u8, fields: Vec<(Vec<u8>, Vec<u8>)>, end_stream: bool, end_headers: bool },
     Continuation { stream: u8, fragment: Vec<u8>, end: bool },
     Data { stream: u8, len: u16, end: bool, pad: Option<u8> },
@@ -44,8 +48,10 @@ fn sid(n: u8) -> StreamId {
 
 const CAP: u32 = 8;
 
-fuzz_target!(|ops: Vec<Op>| {
+fuzz_target!(|input: (bool, Vec<Op>)| {
+    let (extended, ops) = input;
     let config = Config::new()
+        .connect_protocol(extended)
         .max_concurrent_streams(CAP)
         .max_header_list_size(2048)
         .max_output(64 * 1024);
@@ -76,6 +82,31 @@ fuzz_target!(|ops: Vec<Op>| {
                 }
                 let mut block = Vec::new();
                 enc.encode(fields, &mut block);
+                enc_frame(
+                    &Frame::Headers {
+                        stream: sid(*stream),
+                        end_stream: *end,
+                        end_headers: true,
+                        priority: None,
+                        fragment: &block,
+                        padding: None,
+                    },
+                    &mut out,
+                );
+            }
+            Op::Connect { stream, protocol, omit, method, end } => {
+                let fields = [
+                    HeaderField::new(b":method", if *method { b"CONNECT" } else { b"GET" }),
+                    HeaderField::new(b":protocol", protocol),
+                    HeaderField::new(b":scheme", b"https"),
+                    HeaderField::new(b":authority", b"a.example"),
+                    HeaderField::new(b":path", b"/ws"),
+                ];
+                let mut block = Vec::new();
+                enc.encode(
+                    fields.iter().enumerate().filter(|(i, _)| *i != usize::from(*omit)).map(|(_, f)| *f),
+                    &mut block,
+                );
                 enc_frame(
                     &Frame::Headers {
                         stream: sid(*stream),
@@ -177,7 +208,12 @@ fuzz_target!(|ops: Vec<Op>| {
             let _ = wire.drain(..n);
             loop {
                 match conn.poll() {
-                    Ok(Some(Event::Request { stream, end_stream, .. })) => {
+                    Ok(Some(Event::Request { stream, end_stream, head, scheme, .. })) => {
+                        if conn.protocol(stream).is_some() {
+                            assert!(extended, "a :protocol accepted with the setting off");
+                            assert_eq!(head.view().method_str(), "GET");
+                            assert!(scheme.is_some());
+                        }
                         if end_stream {
                             let _ = conn.send_headers(stream, 204, &[], true);
                         }

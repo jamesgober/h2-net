@@ -39,6 +39,8 @@ The design lock of 0.2.0 now covers the codec only; the connection API moves to 
 - [ ] serve-net's engine slot for several streams per connection; ALPN `h2` selects h2-net; serve-net's scheduler uses the priority signals. Waits on h2-net's first functional release: serve-net takes dependencies at published versions only, never by path.
 - [x] Head pooling: tried and rejected (PLAN section 6).
 - [x] v0.3.1: the client side, released and published on crates.io, the first publish (D-016).
+- [x] Extended `CONNECT` (RFC 8441), server side, off unless `Config::connect_protocol` is on: `SETTINGS_ENABLE_CONNECT_PROTOCOL`, `:protocol` with the section 4 rules, the request reported as the `GET` it replaces with `ServerConn::protocol`, and the stream a tunnel after its `2xx` (D-017). For serve-net's WebSocket over HTTP/2. Tests for both settings and the rules, and the server fuzz target sends extended `CONNECT`s with the setting on and off.
+- [x] A peer's `WINDOW_UPDATE` for a stream that just closed no longer pushes a client that gives window back for every `DATA` frame over the control budget: `DATA` frames sent count as work (D-018).
 
 ## v1.0.0 - Stable
 - [ ] Frozen after direct mode has served HTTP/2 in production.

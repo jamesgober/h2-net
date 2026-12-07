@@ -1549,3 +1549,252 @@ fn test_pending_priority_updates_are_bounded() {
     );
     assert!(conn.pending_priority.is_empty());
 }
+
+const WS: [(&[u8], &[u8]); 5] = [
+    (b":method", b"CONNECT"),
+    (b":protocol", b"websocket"),
+    (b":scheme", b"https"),
+    (b":authority", b"example.com"),
+    (b":path", b"/chat?room=1"),
+];
+
+fn without(name: &[u8]) -> Vec<(&'static [u8], &'static [u8])> {
+    WS.iter().copied().filter(|(n, _)| *n != name).collect()
+}
+
+#[test]
+fn test_extended_connect_is_off_by_default() {
+    let mut conn = ServerConn::new(Config::new());
+    let out = Reader::new().read(&mut conn);
+    let Out::Settings { params, .. } = &out[0] else {
+        panic!("{out:?}")
+    };
+    assert!(params.iter().all(|(id, _)| *id != 0x8), "{params:?}");
+    let (mut conn, mut reader) = open(Config::new());
+    let evs = run(&mut conn, &Client::bare().headers(1, &WS, false).take());
+    assert_eq!(
+        evs,
+        [Ev::Rejected {
+            stream: 1,
+            reason: Rejection::Malformed(Malformed::UnknownPseudo)
+        }]
+    );
+    assert_eq!(
+        reader.read(&mut conn),
+        [Out::Rst {
+            stream: 1,
+            code: ErrorCode::PROTOCOL_ERROR
+        }]
+    );
+}
+
+#[test]
+fn test_extended_connect_opens_a_tunnel() {
+    let config = Config::new().connect_protocol(true);
+    let mut conn = ServerConn::new(config);
+    let out = Reader::new().read(&mut conn);
+    let Out::Settings { params, .. } = &out[0] else {
+        panic!("{out:?}")
+    };
+    assert!(params.contains(&(0x8, 1)), "{params:?}");
+
+    let (mut conn, mut reader) = open(config);
+    let mut c = Client::bare();
+    c.headers(1, &WS, false);
+    let mut evs = vec![];
+    conn.feed(&c.take());
+    while let Some(e) = conn.poll().unwrap() {
+        if let Event::Request {
+            stream,
+            head,
+            scheme,
+            end_stream,
+            ..
+        } = &e
+        {
+            let h = head.view();
+            assert_eq!(h.method_str(), "GET");
+            assert_eq!(h.path(), "/chat");
+            assert_eq!(h.query(), Some("room=1"));
+            assert_eq!(h.host(), Some("example.com"));
+            assert_eq!(*scheme, Some(Scheme::Https));
+            assert!(!end_stream);
+            assert_eq!(stream.value(), 1);
+        }
+        evs.push(own(e));
+    }
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    assert_eq!(conn.protocol(sid(1)), Some(&b"websocket"[..]));
+
+    // The 2xx head, then DATA both ways until each side ends.
+    conn.send_headers(sid(1), 200, &[], false).unwrap();
+    assert_eq!(conn.send_data(sid(1), b"from server", false), Ok(11));
+    let evs = run(
+        &mut conn,
+        &Client::bare().data(1, b"from client", false).take(),
+    );
+    assert_eq!(
+        evs,
+        [Ev::Data {
+            stream: 1,
+            data: b"from client".to_vec(),
+            end: false
+        }]
+    );
+    conn.release(sid(1), 11);
+    let evs = run(&mut conn, &Client::bare().data(1, b"", true).take());
+    assert_eq!(
+        evs,
+        [Ev::Data {
+            stream: 1,
+            data: vec![],
+            end: true
+        }]
+    );
+    assert_eq!(conn.send_data(sid(1), b"bye", true), Ok(3));
+    let out = reader.read(&mut conn);
+    assert_eq!(
+        out[0],
+        Out::Headers {
+            stream: 1,
+            end: false,
+            fields: vec![(":status".into(), "200".into())]
+        }
+    );
+    assert!(out.contains(&Out::Data {
+        stream: 1,
+        len: 11,
+        end: false
+    }));
+    assert!(out.contains(&Out::Data {
+        stream: 1,
+        len: 3,
+        end: true
+    }));
+    assert_eq!(conn.open_streams(), 0);
+    assert_eq!(conn.protocol(sid(1)), None);
+}
+
+#[test]
+fn test_extended_connect_rules() {
+    let config = Config::new().connect_protocol(true);
+    let not_connect: Vec<(&[u8], &[u8])> = WS
+        .iter()
+        .map(|&(n, v)| {
+            if n == b":method" {
+                (n, &b"GET"[..])
+            } else {
+                (n, v)
+            }
+        })
+        .collect();
+    let not_token: Vec<(&[u8], &[u8])> = WS
+        .iter()
+        .map(|&(n, v)| {
+            if n == b":protocol" {
+                (n, &b"web socket"[..])
+            } else {
+                (n, v)
+            }
+        })
+        .collect();
+    let empty: Vec<(&[u8], &[u8])> = WS
+        .iter()
+        .map(|&(n, v)| {
+            if n == b":protocol" {
+                (n, &b""[..])
+            } else {
+                (n, v)
+            }
+        })
+        .collect();
+    let star: Vec<(&[u8], &[u8])> = WS
+        .iter()
+        .map(|&(n, v)| {
+            if n == b":path" {
+                (n, &b"*"[..])
+            } else {
+                (n, v)
+            }
+        })
+        .collect();
+    let mut host_only = without(b":authority");
+    host_only.push((b"host", b"example.com"));
+    let cases: [(&[(&[u8], &[u8])], Malformed); 8] = [
+        (&without(b":authority"), Malformed::MissingPseudo),
+        (&host_only, Malformed::MissingPseudo),
+        (&without(b":path"), Malformed::MissingPseudo),
+        (&without(b":scheme"), Malformed::MissingPseudo),
+        (&not_connect, Malformed::Protocol),
+        (&not_token, Malformed::Protocol),
+        (&empty, Malformed::Protocol),
+        (&star, Malformed::Path),
+    ];
+    for (fields, want) in cases {
+        let (mut conn, _) = open(config);
+        let evs = run(&mut conn, &Client::bare().headers(1, fields, false).take());
+        assert_eq!(
+            evs,
+            [Ev::Rejected {
+                stream: 1,
+                reason: Rejection::Malformed(want)
+            }],
+            "{fields:?}"
+        );
+    }
+    // A plain CONNECT is unchanged with the setting on.
+    let (mut conn, _) = open(config);
+    let plain: [(&[u8], &[u8]); 2] = [(b":method", b"CONNECT"), (b":authority", b"a.example:443")];
+    let evs = run(&mut conn, &Client::bare().headers(1, &plain, false).take());
+    assert_eq!(
+        evs,
+        [Ev::Request {
+            stream: 1,
+            path: "a.example:443".into(),
+            end: false
+        }]
+    );
+    assert_eq!(conn.protocol(sid(1)), None);
+}
+
+/// A client that gives window back for every DATA frame, on many streams
+/// at once, sends some of those updates after the streams closed. They
+/// answer this side's DATA frames, and are weighed against them.
+#[test]
+fn test_late_window_updates_after_a_close_are_not_a_flood() {
+    let late = |config: Config, updates: usize| {
+        let (mut conn, _) = open(config);
+        let mut c = Client::bare();
+        for i in 0..20u32 {
+            c.get(1 + 2 * i, "/");
+        }
+        let evs = run(&mut conn, &c.take());
+        assert_eq!(evs.len(), 20);
+        for i in 0..20u32 {
+            let s = sid(1 + 2 * i);
+            conn.send_headers(s, 200, &[], false).unwrap();
+            for n in 0..4 {
+                assert_eq!(conn.send_data(s, &[b'x'; 100], n == 3), Ok(100));
+            }
+        }
+        assert_eq!(conn.open_streams(), 0);
+        let mut c = Client::bare();
+        for i in 0..updates {
+            let stream = 1 + 2 * (i as u32 % 20);
+            c.frame(&Frame::WindowUpdate {
+                stream: sid(stream),
+                increment: 100,
+            });
+        }
+        let mut evs = run(&mut conn, &c.take());
+        evs.retain(|e| matches!(e, Ev::Error(_)));
+        evs
+    };
+    // One update for each DATA frame: within a strict budget.
+    assert!(late(Config::new().control_budget(10, 1), 80).is_empty());
+    // A flood of them still ends the connection.
+    assert_eq!(
+        late(Config::new(), 20_000),
+        [Ev::Error(ConnErrorKind::ControlFlood)]
+    );
+}

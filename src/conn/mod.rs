@@ -68,6 +68,7 @@ mod error;
 mod fields;
 mod priority;
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
@@ -109,6 +110,7 @@ pub struct Config {
     max_unread_answers: u32,
     max_output: u32,
     auto_release: bool,
+    connect_protocol: bool,
 }
 
 impl Default for Config {
@@ -138,6 +140,7 @@ impl Config {
             max_unread_answers: 1000,
             max_output: 256 * 1024,
             auto_release: false,
+            connect_protocol: false,
         }
     }
 
@@ -248,7 +251,8 @@ impl Config {
     /// the first, `PING`, `PRIORITY`, `PRIORITY_UPDATE`, empty `DATA`
     /// without `END_STREAM`, frames of unknown type, and frames for closed
     /// streams. The connection ends once they exceed `floor` and also
-    /// `ratio` times the requests and `DATA` frames received. Cost: two
+    /// `ratio` times the requests and `DATA` frames received and the `DATA`
+    /// frames sent (a peer's late `WINDOW_UPDATE`s answer those). Cost: two
     /// counters.
     #[must_use]
     pub const fn control_budget(mut self, floor: u32, ratio: u32) -> Self {
@@ -285,6 +289,22 @@ impl Config {
         self.auto_release = on;
         self
     }
+
+    /// Extended `CONNECT` (RFC 8441, default off): a server sends
+    /// `SETTINGS_ENABLE_CONNECT_PROTOCOL` and accepts a `CONNECT` with
+    /// `:protocol`, such as WebSocket over HTTP/2. Such a request needs
+    /// `:scheme`, `:path`, and `:authority`; it is reported as the `GET`
+    /// it replaces (RFC 8441 section 5), with the protocol in
+    /// [`ServerConn::protocol`], and once its `2xx` head is sent the
+    /// stream carries `DATA` both ways until either side ends it. Off, a
+    /// `:protocol` is malformed and the stream is reset. A client ignores
+    /// it: the setting is the server's to send. Cost: the setting's 6 bytes
+    /// in the preface, and the protocol's name kept with its stream.
+    #[must_use]
+    pub const fn connect_protocol(mut self, on: bool) -> Self {
+        self.connect_protocol = on;
+        self
+    }
 }
 
 const fn clamp(n: u32, lo: u32, hi: u32) -> u32 {
@@ -309,7 +329,8 @@ pub enum Event<'a> {
         /// follows: none, a `content-length`, or chunked (a body of unknown
         /// length; HTTP/2 itself has no chunked encoding).
         head: OwnedRequestHead,
-        /// `:scheme`, or `None` for `CONNECT`.
+        /// `:scheme`, or `None` for `CONNECT` (an extended `CONNECT` has
+        /// one; see [`Config::connect_protocol`]).
         scheme: Option<Scheme>,
         /// The request's priority (RFC 9218): from a `PRIORITY_UPDATE`
         /// that arrived before the request, or else its `priority` field,
@@ -471,6 +492,8 @@ struct Stream {
     priority: PriorityParams,
     /// Client: the final status received; `None` until the response head.
     response_status: Option<u16>,
+    /// An extended `CONNECT`'s `:protocol` (RFC 8441).
+    protocol: Option<Box<[u8]>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -692,13 +715,16 @@ impl<R: Role> Connection<R> {
 
     fn send_preface(&mut self) {
         let c = self.config;
-        let mut params = Vec::with_capacity(6);
+        let mut params = Vec::with_capacity(7);
         if R::CLIENT {
             // The client speaks first, and refuses server push.
             self.out.extend_from_slice(PREFACE);
             params.push((SettingId::ENABLE_PUSH, 0));
         } else {
             params.push((SettingId::MAX_CONCURRENT_STREAMS, c.max_concurrent_streams));
+            if c.connect_protocol {
+                params.push((SettingId::ENABLE_CONNECT_PROTOCOL, 1));
+            }
         }
         params.push((SettingId::MAX_HEADER_LIST_SIZE, c.max_header_list_size));
         params.push((SettingId::NO_RFC7540_PRIORITIES, 1));
@@ -1509,6 +1535,7 @@ impl<R: Role> Connection<R> {
             wants_write: false,
             priority: PriorityParams::default(),
             response_status: None,
+            protocol: None,
         };
         if self.list.is_oversized() {
             // Answered here; the application never sees it.
@@ -1530,6 +1557,7 @@ impl<R: Role> Connection<R> {
         let mapped = match fields::map_request(
             &self.list,
             end_stream,
+            !R::CLIENT && self.config.connect_protocol,
             &self.limits,
             &mut self.synth,
             &mut self.slots,
@@ -1546,6 +1574,7 @@ impl<R: Role> Connection<R> {
         };
         s.content_length = mapped.content_length;
         s.is_head = mapped.is_head;
+        s.protocol = mapped.protocol;
         s.priority = pending.unwrap_or_else(|| self.field_priority());
         let priority = s.priority;
         let _ = self.streams.insert(id, s);
@@ -1929,6 +1958,9 @@ impl<R: Role> Connection<R> {
             let mut chunks = taken.chunks(max_frame.max(1)).peekable();
             while let Some(chunk) = chunks.next() {
                 let last = chunks.peek().is_none();
+                // The peer's `WINDOW_UPDATE`s answer these, and may arrive
+                // after the stream closed: they are weighed against them.
+                self.work = self.work.saturating_add(1);
                 self.write_frame(&Frame::Data {
                     stream,
                     end_stream: end && last,
@@ -2035,6 +2067,13 @@ impl Connection<Server> {
     #[must_use]
     pub fn priority(&self, stream: StreamId) -> Option<PriorityParams> {
         self.streams.get(&stream.value()).map(|s| s.priority)
+    }
+
+    /// An open stream's `:protocol`, when its request was an extended
+    /// `CONNECT` (RFC 8441; [`Config::connect_protocol`]).
+    #[must_use]
+    pub fn protocol(&self, stream: StreamId) -> Option<&[u8]> {
+        self.streams.get(&stream.value())?.protocol.as_deref()
     }
 
     /// Sends a response head (or an informational `1xx` head, which may
@@ -2217,6 +2256,7 @@ impl Connection<Client> {
             wants_write: false,
             priority: PriorityParams::default(),
             response_status: None,
+            protocol: None,
         };
         let _ = self.streams.insert(stream.value(), s);
         Ok(stream)

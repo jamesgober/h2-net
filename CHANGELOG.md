@@ -11,6 +11,31 @@
 
 ## [Unreleased]
 
+---
+
+## [0.3.2] - 2026-12-07
+
+Extended CONNECT, for WebSocket over HTTP/2.
+
+### Added
+
+- Extended `CONNECT` (RFC 8441) on the server side, for WebSocket over
+  HTTP/2. Off by default; `Config::connect_protocol(true)` sends
+  `SETTINGS_ENABLE_CONNECT_PROTOCOL` and accepts a `CONNECT` with
+  `:protocol`, `:scheme`, `:path`, and `:authority`. The request is
+  reported as the `GET` it replaces, `ServerConn::protocol(stream)` gives
+  the protocol, and after a `2xx` head the stream carries data both ways.
+- `Malformed::Protocol`: a `:protocol` on a request other than `CONNECT`,
+  or one that is not a token.
+
+### Fixed
+
+- A client that gives window back for every `DATA` frame on many streams
+  at once could be ended with `ENHANCE_YOUR_CALM` when the streams
+  finished: its updates for streams that had just closed counted against
+  the control budget with nothing to weigh them against. `DATA` frames
+  this side sends now count as work.
+
 ### Performance
 
 - The HPACK encoder finds static table names with a generated `match`
@@ -107,7 +132,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/h2-net/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/jamesgober/h2-net/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/jamesgober/h2-net/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/jamesgober/h2-net/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/jamesgober/h2-net/releases/tag/v0.3.0
 [0.1.0]: https://github.com/jamesgober/h2-net/releases/tag/v0.1.0
