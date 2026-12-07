@@ -796,3 +796,20 @@ fn test_continuation_flood_from_a_server_is_refused() {
     }
     assert_eq!(got, [C::Error(ConnErrorKind::ContinuationFlood)]);
 }
+
+#[test]
+fn test_client_never_sends_the_connect_protocol_setting() {
+    let c = ClientConn::new(Config::new().connect_protocol(true));
+    let out = c.output();
+    let Decoded::Frame {
+        frame: Frame::Settings(s),
+        ..
+    } = frame::decode(&out[PREFACE.len()..], 1 << 24).unwrap()
+    else {
+        panic!()
+    };
+    assert!(
+        s.iter()
+            .all(|(id, _)| id != SettingId::ENABLE_CONNECT_PROTOCOL)
+    );
+}

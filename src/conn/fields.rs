@@ -52,6 +52,13 @@ pub(crate) struct Mapped {
     pub(crate) scheme: Option<Scheme>,
     pub(crate) content_length: Option<u64>,
     pub(crate) is_head: bool,
+    /// An extended `CONNECT`'s `:protocol` (RFC 8441).
+    pub(crate) protocol: Option<alloc::boxed::Box<[u8]>>,
+}
+
+/// A token character (RFC 9110 section 5.6.2), either case.
+const fn is_tchar(b: u8) -> bool {
+    is_tchar_lower(b.to_ascii_lowercase())
 }
 
 const fn is_tchar_lower(b: u8) -> bool {
@@ -115,14 +122,19 @@ struct Pseudo<'a> {
     scheme: Option<&'a [u8]>,
     authority: Option<&'a [u8]>,
     path: Option<&'a [u8]>,
+    protocol: Option<&'a [u8]>,
 }
 
 /// Checks a request's field section and maps it onto http-net's head.
 /// `synth` is scratch space for the HTTP/1.1 rendering; `slots` holds
-/// http-net's field records.
+/// http-net's field records. `extended` accepts `:protocol` (this side
+/// sent `SETTINGS_ENABLE_CONNECT_PROTOCOL`, RFC 8441): an extended
+/// `CONNECT` is written out as the `GET` it replaces (RFC 8441 section 5),
+/// since its target is a path, which HTTP/1.1 does not allow on `CONNECT`.
 pub(crate) fn map_request(
     list: &HeaderList,
     end_stream: bool,
+    extended: bool,
     limits: &Limits,
     synth: &mut Vec<u8>,
     slots: &mut Vec<FieldSpan>,
@@ -141,6 +153,7 @@ pub(crate) fn map_request(
                 b"scheme" => &mut p.scheme,
                 b"authority" => &mut p.authority,
                 b"path" => &mut p.path,
+                b"protocol" if extended => &mut p.protocol,
                 _ => return Err(Malformed::UnknownPseudo),
             };
             if slot.replace(f.value).is_some() {
@@ -161,7 +174,19 @@ pub(crate) fn map_request(
         }
     }
     let method = p.method.ok_or(Malformed::MissingPseudo)?;
-    let connect = method == b"CONNECT";
+    if let Some(protocol) = p.protocol {
+        // RFC 8441 section 4: only on CONNECT, a token, and with the
+        // pseudo-headers of the request it replaces.
+        if method != b"CONNECT" || protocol.is_empty() || !protocol.iter().all(|&b| is_tchar(b)) {
+            return Err(Malformed::Protocol);
+        }
+        if p.scheme.is_none() || p.path.is_none() || p.authority.is_none() {
+            return Err(Malformed::MissingPseudo);
+        }
+    }
+    let extended_connect = p.protocol.is_some();
+    let connect = method == b"CONNECT" && !extended_connect;
+    let method: &[u8] = if extended_connect { b"GET" } else { method };
     let scheme = if connect {
         if p.scheme.is_some() || p.path.is_some() || p.authority.is_none() {
             return Err(Malformed::MissingPseudo);
@@ -256,6 +281,7 @@ pub(crate) fn map_request(
         scheme,
         content_length,
         is_head: method == b"HEAD",
+        protocol: p.protocol.map(alloc::boxed::Box::from),
     })
 }
 
@@ -329,7 +355,14 @@ mod tests {
     }
 
     fn map(fields: &[(&[u8], &[u8])], end: bool) -> Result<Mapped, Malformed> {
-        map_request(&list(fields), end, &Limits::new(), &mut vec![], &mut vec![])
+        map_request(
+            &list(fields),
+            end,
+            false,
+            &Limits::new(),
+            &mut vec![],
+            &mut vec![],
+        )
     }
 
     const BASE: [(&[u8], &[u8]); 4] = [

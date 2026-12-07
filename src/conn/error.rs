@@ -231,12 +231,15 @@ pub enum Malformed {
     /// `te` with a value other than `trailers`.
     Te,
     /// A pseudo-header this crate does not accept (`:protocol` included,
-    /// since extended CONNECT is not offered).
+    /// unless [`Config::connect_protocol`](super::Config::connect_protocol)
+    /// is on).
     UnknownPseudo,
     /// A pseudo-header after a regular field, or repeated.
     PseudoOrder,
     /// `:method`, or for a request other than `CONNECT` `:scheme` or
-    /// `:path`, is missing; or `CONNECT` carries `:scheme` or `:path`.
+    /// `:path`, is missing; or `CONNECT` carries `:scheme` or `:path`; or
+    /// an extended `CONNECT` (RFC 8441) lacks `:scheme`, `:path`, or
+    /// `:authority`.
     MissingPseudo,
     /// A `:scheme` other than `http` or `https`.
     Scheme,
@@ -257,4 +260,7 @@ pub enum Malformed {
     /// A response without one `:status` of three digits, `101`, or an
     /// informational head that ends the stream.
     Status,
+    /// A `:protocol` (RFC 8441) on a request other than `CONNECT`, or one
+    /// that is not a token.
+    Protocol,
 }

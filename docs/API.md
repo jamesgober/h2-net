@@ -166,7 +166,7 @@ The server side of one HTTP/2 connection, without I/O.
 - `send_trailers(stream, fields)`, `reset(stream, code)`.
 - `release(stream, n)`: gives request body bytes back to the peer's windows once dealt with.
 - `shutdown()`: graceful, in two steps; `close(code)`: at once.
-- `is_done()`, `settings_acked()`, `open_streams()`, `priority(stream)`.
+- `is_done()`, `settings_acked()`, `open_streams()`, `priority(stream)`, `protocol(stream)` (an extended `CONNECT`'s `:protocol`, RFC 8441).
 
 ```rust
 use h2_net::conn::{Config, Event, ServerConn};
@@ -254,7 +254,7 @@ assert_eq!(status, Some(204));
 
 ### `Config`
 
-Secure defaults, each setter documenting its cost: `max_concurrent_streams` (100), `stream_window` (256 KiB), `connection_window` (1 MiB), `max_frame_size` (16,384), `header_table_size` (4096), `max_header_list_size` (16 KiB; over it, `431`), `max_header_block` (64 KiB), `max_continuations` (32), `encoder_table_size` (4096), `reset_budget` (200, 4), `control_budget` (1000, 10), `max_unread_answers` (1000), `max_output` (256 KiB), `auto_release` (off).
+Secure defaults, each setter documenting its cost: `max_concurrent_streams` (100), `stream_window` (256 KiB), `connection_window` (1 MiB), `max_frame_size` (16,384), `header_table_size` (4096), `max_header_list_size` (16 KiB; over it, `431`), `max_header_block` (64 KiB), `max_continuations` (32), `encoder_table_size` (4096), `reset_budget` (200, 4), `control_budget` (1000, 10), `max_unread_answers` (1000), `max_output` (256 KiB), `auto_release` (off), `connect_protocol` (off; on, a server offers extended `CONNECT`, RFC 8441, and reports such a request as the `GET` it replaces, with the protocol in `protocol(stream)`).
 
 ### `Event`
 
