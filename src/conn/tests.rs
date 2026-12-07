@@ -1720,7 +1720,8 @@ fn test_extended_connect_rules() {
         .collect();
     let mut host_only = without(b":authority");
     host_only.push((b"host", b"example.com"));
-    let cases: [(&[(&[u8], &[u8])], Malformed); 8] = [
+    type Fields<'a> = &'a [(&'a [u8], &'a [u8])];
+    let cases: [(Fields<'_>, Malformed); 8] = [
         (&without(b":authority"), Malformed::MissingPseudo),
         (&host_only, Malformed::MissingPseudo),
         (&without(b":path"), Malformed::MissingPseudo),
